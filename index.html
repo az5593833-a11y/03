@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>张嘴消水果 · 口控手势交互</title>
+    <!-- MediaPipe FaceMesh 核心库 (精确捕捉嘴部关键点) -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+    <!-- MediaPipe Camera 工具 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        body {
+            width: 100vw;
+            height: 100vh;
+            overflow: hidden;
+            background: #0c0f1c;
+            font-family: 'Segoe UI', 'Poppins', system-ui, -apple-system, 'SF Pro Text', sans-serif;
+        }
+
+        /* 主画布 —— 摄像头背景 + 水果 + 嘴部特效 */
+        #canvas {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+            object-fit: cover;
+            cursor: crosshair;
+        }
+
+        /* 简约高级 UI 面板 */
+        .game-ui {
+            position: fixed;
+            top: 20px;
+            left: 0;
+            right: 0;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0 20px;
+            z-index: 20;
+            pointer-events: none;
+            backdrop-filter: blur(12px);
+            background: rgba(10, 15, 30, 0.5);
+            border-radius: 60px;
+            width: 90%;
+            margin: 0 auto;
+            left: 5%;
+            right: 5%;
+            top: 16px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+            border: 0.5px solid rgba(255,255,255,0.2);
+        }
+        .score-box, .mouth-status {
+            padding: 8px 18px;
+            font-weight: 600;
+            font-size: 1.2rem;
+            letter-spacing: 1px;
+            color: white;
+            text-shadow: 0 0 5px rgba(0,0,0,0.5);
+        }
+        .score-box span, .mouth-status span {
+            background: #ff6b4a;
+            padding: 4px 12px;
+            border-radius: 40px;
+            margin-left: 8px;
+            color: #fff;
+            font-weight: bold;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+        }
+        .mouth-status span {
+            background: #2ecc71;
+        }
+        .instruction {
+            position: fixed;
+            bottom: 20px;
+            left: 0;
+            right: 0;
+            text-align: center;
+            font-size: 13px;
+            font-weight: 500;
+            color: rgba(255,255,240,0.9);
+            background: rgba(0,0,0,0.5);
+            backdrop-filter: blur(5px);
+            width: fit-content;
+            margin: 0 auto;
+            padding: 6px 16px;
+            border-radius: 50px;
+            pointer-events: none;
+            z-index: 20;
+            font-family: monospace;
+        }
+        .loading-tip {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0,0,0,0.8);
+            backdrop-filter: blur(12px);
+            padding: 18px 32px;
+            border-radius: 60px;
+            color: white;
+            font-weight: 600;
+            z-index: 100;
+            text-align: center;
+            border: 1px solid rgba(255,200,100,0.5);
+            font-size: 1rem;
+            white-space: nowrap;
+            transition: opacity 0.6s ease;
+            pointer-events: none;
+            font-family: monospace;
+        }
+        @media (max-width: 600px) {
+            .score-box, .mouth-status { font-size: 0.9rem; padding: 4px 8px; }
+            .score-box span, .mouth-status span { padding: 3px 10px; font-size: 0.9rem; }
+            .instruction { font-size: 10px; bottom: 12px; }
+        }
+        /* 张嘴波纹特效 (瞬态canvas绘制) 不需要额外元素 */
+    </style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div class="game-ui">
+    <div class="score-box">🍎 消除得分 <span id="scoreValue">0</span></div>
+    <div class="mouth-status">👄 嘴巴状态 <span id="mouthStateText">检测中</span></div>
+</div>
+<div class="instruction">😲 张 嘴 → 精准消除 嘴部位置 的水果 (冷却0.5秒)  |  水果雨 极速掉落</div>
+<div id="loadingMsg" class="loading-tip">🍊 加载魔法口腔引擎... 请允许摄像头权限</div>
+
+<script>
+    (function(){
+        // ------------------- 游戏配置 -------------------
+        const CONFIG = {
+            // 水果生成
+            FRUIT_GEN_INTERVAL: 0.65,     // 秒生成一个水果（密集下落）
+            FRUIT_BASE_SPEED: 180,        // 基础下落速度 px/s
+            GRAVITY: 240,                 // 重力加速度 px/s²
+            FRUIT_RADIUS: 24,              // 水果半径(px)
+            // 嘴巴消除
+            MOUTH_COOLDOWN_MS: 500,        // 张嘴消除冷却(ms)，避免连爆
+            ELIMINATION_RADIUS: 75,        // 嘴巴消除有效半径(px) 精准定位消除一个最近水果
+            // 张嘴检测参数 (嘴部纵横比MAR)
+            MOUTH_OPEN_THRESHOLD: 0.35,    // 大于此值视为张嘴
+            MOUTH_CLOSE_THRESHOLD: 0.28,   // 闭嘴阈值（滞后）
+            // 物理边界
+            CANVAS_PADDING: 30,
+        };
+
+        // 水果种类库 (视觉多彩 + emoji / 图案)
+        const FRUIT_TYPES = [
+            { name: "🍎", color1: "#e34234", color2: "#c72a1f", emoji: "🍎" },
+            { name: "🍊", color1: "#ffa500", color2: "#e68a00", emoji: "🍊" },
+            { name: "🍓", color1: "#fc4a6c", color2: "#e63256", emoji: "🍓" },
+            { name: "🍉", color1: "#41b34a", color2: "#2d8c36", emoji: "🍉" },
+            { name: "🍒", color1: "#c41e3a", color2: "#9c162e", emoji: "🍒" },
+            { name: "🥝", color1: "#8b5a2b", color2: "#6e451f", emoji: "🥝" },
+            { name: "🍑", color1: "#ffcc88", color2: "#e6b366", emoji: "🍑" },
+            { name: "🍇", color1: "#a142b5", color2: "#8b2fa5", emoji: "🍇" }
+        ];
+
+        // DOM 元素
+        const canvas = document.getElementById('canvas');
+        let ctx = canvas.getContext('2d');
+        const scoreSpan = document.getElementById('scoreValue');
+        const mouthStateSpan = document.getElementById('mouthStateText');
+
+        // 游戏数据
+        let fruits = [];            // 水果对象数组
+        let score = 0;
+        let lastFruitGen = 0;
+        let lastTimestamp = 0;
+        
+        // 嘴部控制数据
+        let mouthCenter = { x: -1, y: -1 };        // 嘴部中心点(像素坐标)
+        let isMouthOpen = false;                   // 当前张嘴状态 (逻辑)
+        let lastMouthOpenFlag = false;              // 上一帧物理张嘴标志
+        let lastEliminateTime = 0;                  // 上次消除时间戳(ms)
+        let mouthOpenRatio = 0.0;                   // 实时开合比例(展示用)
+        
+        // MediaPipe 相关
+        let faceMesh = null;
+        let camera = null;
+        let isModelReady = false;
+        
+        // 辅助动画 & 特效
+        let eliminateEffect = { active: false, x: 0, y: 0, timer: 0 };
+        
+        // ---------- 水果类 (简单结构) ----------
+        class Fruit {
+            constructor(x, y, vx, vy, typeIdx, radius) {
+                this.x = x;
+                this.y = y;
+                this.vx = vx;
+                this.vy = vy;
+                this.type = typeIdx;      // 索引到 FRUIT_TYPES
+                this.radius = radius;
+            }
+        }
+        
+        // 生成随机水果 (初始位置在顶部随机x)
+        function spawnRandomFruit(canvasW) {
+            if (!canvasW || canvasW <= 0) return;
+            const radius = CONFIG.FRUIT_RADIUS;
+            const x = radius + Math.random() * (canvasW - radius * 2);
+            const y = -radius - Math.random() * 20;
+            // 水平微小飘移，更生动
+            const vx = (Math.random() - 0.5) * 60;
+            // 初始垂直速度 + 重力加速度效果（高速下落）
+            const vy = CONFIG.FRUIT_BASE_SPEED + Math.random() * 100;
+            const typeIdx = Math.floor(Math.random() * FRUIT_TYPES.length);
+            return new Fruit(x, y, vx, vy, typeIdx, radius);
+        }
+        
+        // 更新所有水果物理 (delta秒)
+        function updateFruits(deltaSec, canvasW, canvasH) {
+            const gravity = CONFIG.GRAVITY;
+            const radius = CONFIG.FRUIT_RADIUS;
+            for (let i = 0; i < fruits.length; i++) {
+                const f = fruits[i];
+                f.vy += gravity * deltaSec;
+                f.x += f.vx * deltaSec;
+                f.y += f.vy * deltaSec;
+                // 左右边界轻微反弹/限制 (避免卡在边界外)
+                if (f.x - radius < 0) {
+                    f.x = radius;
+                    f.vx = -f.vx * 0.5;
+                }
+                if (f.x + radius > canvasW) {
+                    f.x = canvasW - radius;
+                    f.vx = -f.vx * 0.5;
+                }
+                // 超出底部或超出顶部太离谱则移除
+                if (f.y + radius > canvasH + 100 || f.y + radius < -150) {
+                    fruits.splice(i,1);
+                    i--;
+                }
+            }
+        }
+        
+        // 生成新水果 (基于时间间隔)
+        function generateFruitsByInterval(nowSec, canvasW) {
+            if (!canvasW || canvasW <= 0) return;
+            if (nowSec - lastFruitGen >= CONFIG.FRUIT_GEN_INTERVAL) {
+                const newFruit = spawnRandomFruit(canvasW);
+                if (newFruit) fruits.push(newFruit);
+                // 偶尔一次生成两个增加密集感(但为了性能，生成一个即可，但可概率多一个)
+                if (Math.random() < 0.35 && fruits.length < 45) {
+                    const extra = spawnRandomFruit(canvasW);
+                    if (extra) fruits.push(extra);
+                }
+                lastFruitGen = nowSec;
+            }
+        }
+        
+        // ---------- 核心: 张嘴消除水果 (精准定位嘴巴中心，消除最近且距离小于阈值的水果) ----------
+        function eliminateFruitByMouth(mouthPos, currentTimeMs) {
+            if (!mouthPos || (mouthPos.x <= 0 && mouthPos.y <= 0)) return false;
+            if (currentTimeMs - lastEliminateTime < CONFIG.MOUTH_COOLDOWN_MS) return false;
+            
+            let closestIdx = -1;
+            let minDist = Infinity;
+            const threshold = CONFIG.ELIMINATION_RADIUS;
+            
+            for (let i = 0; i < fruits.length; i++) {
+                const f = fruits[i];
+                const dx = f.x - mouthPos.x;
+                const dy = f.y - mouthPos.y;
+                const dist = Math.hypot(dx, dy);
+                if (dist < minDist && dist <= threshold) {
+                    minDist = dist;
+                    closestIdx = i;
+                }
+            }
+            
+            if (closestIdx !== -1) {
+                // 消除水果
+                const eliminated = fruits[closestIdx];
+                fruits.splice(closestIdx, 1);
+                score++;
+                scoreSpan.innerText = score;
+                // 触发消除视觉特效
+                eliminateEffect.active = true;
+                eliminateEffect.x = mouthPos.x;
+                eliminateEffect.y = mouthPos.y;
+                eliminateEffect.timer = 0.25; // 持续0.25秒
+                lastEliminateTime = currentTimeMs;
+                // 微震动感（手机轻震可选，但不需要权限。触感可选无）
+                return true;
+            }
+            return false;
+        }
+        
+        // ---------- 嘴部关键点 + 开合检测 (基于MediaPipe FaceMesh) ----------
+        // 计算嘴部纵横比 (MAR: Mouth Aspect Ratio) 基于上下嘴唇距离 / 嘴角宽度
+        // 使用标准 468个关键点索引: 嘴角左78，嘴角右308；上嘴唇中心13，下嘴唇中心14。更稳健。
+        function computeMouthOpenRatio(landmarks, canvasW, canvasH) {
+            if (!landmarks || landmarks.length < 400) return 0;
+            try {
+                // 左嘴角 78, 右嘴角 308
+                const leftCorner = landmarks[78];
+                const rightCorner = landmarks[308];
+                // 上嘴唇下边缘点 13, 下嘴唇上边缘点 14
+                const upperLip = landmarks[13];
+                const lowerLip = landmarks[14];
+                if (!leftCorner || !rightCorner || !upperLip || !lowerLip) return 0;
+                
+                // 嘴角宽度 (欧氏距离)
+                const mouthW = Math.hypot(
+                    (leftCorner.x - rightCorner.x) * canvasW,
+                    (leftCorner.y - rightCorner.y) * canvasH
+                );
+                // 嘴唇开度 (上下距离)
+                const mouthH = Math.hypot(
+                    (upperLip.x - lowerLip.x) * canvasW,
+                    (upperLip.y - lowerLip.y) * canvasH
+                );
+                if (mouthW < 1e-3) return 0;
+                const ratio = mouthH / mouthW;
+                return Math.min(ratio, 1.2);
+            } catch(e) { return 0; }
+        }
+        
+        // 获取嘴巴中心坐标 (基于嘴部轮廓的平均值: 使用多个嘴部关键点, 包围盒中心)
+        // 索引集合: 嘴部外轮廓点 (61, 146, 91, 181, 84, 17, 314, 405, 320, 307, 375, 321, 308, 78) 等，简单用上下左右平均值
+        function getMouthCenter(landmarks, canvasW, canvasH) {
+            if (!landmarks || landmarks.length < 400) return null;
+            // 选取稳定轮廓点: 左嘴角78, 右嘴角308, 上唇中点13, 下唇中点14 再加四周
+            const p1 = landmarks[78];   // 左嘴角
+            const p2 = landmarks[308];  // 右嘴角
+            const p3 = landmarks[13];   // 上唇中点
+            const p4 = landmarks[14];   // 下唇中点
+            if (!p1 || !p2 || !p3 || !p4) return null;
+            let sumX = p1.x + p2.x + p3.x + p4.x;
+            let sumY = p1.y + p2.y + p3.y + p4.y;
+            // 附加更多点增强稳定性: 嘴角附近 61, 291
+            if(landmarks[61]){ sumX+=landmarks[61].x; sumY+=landmarks[61].y; }
+            if(landmarks[291]){ sumX+=landmarks[291].x; sumY+=landmarks[291].y; }
+            const divisor = (landmarks[61] && landmarks[291]) ? 6 : 4;
+            const centerX = (sumX / divisor) * canvasW;
+            const centerY = (sumY / divisor) * canvasH;
+            return { x: Math.min(Math.max(centerX, 0), canvasW), y: Math.min(Math.max(centerY, 0), canvasH) };
+        }
+        
+        // ---------- 绘制所有水果 (精致可爱风格 + 高光) ----------
+        function drawFruits() {
+            for (let f of fruits) {
+                const fruitData = FRUIT_TYPES[f.type];
+                const grad = ctx.createRadialGradient(f.x-5, f.y-5, 5, f.x, f.y, f.radius);
+                grad.addColorStop(0, fruitData.color1);
+                grad.addColorStop(1, fruitData.color2);
+                ctx.beginPath();
+                ctx.arc(f.x, f.y, f.radius-1, 0, Math.PI*2);
+                ctx.fillStyle = grad;
+                ctx.fill();
+                ctx.shadowBlur = 8;
+                ctx.shadowColor = "rgba(0,0,0,0.3)";
+                ctx.beginPath();
+                ctx.arc(f.x, f.y, f.radius-1, 0, Math.PI*2);
+                ctx.fillStyle = grad;
+                ctx.fill();
+                ctx.shadowBlur = 0;
+                // 绘制叶子
+                ctx.fillStyle = "#6fbf4c";
+                ctx.beginPath();
+                ctx.ellipse(f.x-4, f.y-12, 6, 4, -0.3, 0, Math.PI*2);
+                ctx.fill();
+                // emoji 装饰
+                ctx.font = `${Math.floor(f.radius * 0.9)}px "Segoe UI Emoji"`;
+                ctx.fillStyle = "white";
+                ctx.shadowBlur = 2;
+                ctx.fillText(fruitData.emoji, f.x-12, f.y+8);
+                ctx.fillStyle = "rgba(0,0,0,0.2)";
+                ctx.beginPath();
+                ctx.arc(f.x-6, f.y-6, 3, 0, Math.PI*2);
+                ctx.fill();
+                ctx.fillStyle = "white";
+                ctx.beginPath();
+                ctx.arc(f.x-8, f.y-8, 1.5, 0, Math.PI*2);
+                ctx.fill();
+            }
+        }
+        
+        // 绘制嘴部交互光晕与张嘴指示器 (实时反馈)
+        function drawMouthFeedback(center, isOpen, ratio) {
+            if (!center || (center.x === -1 && center.y === -1)) return;
+            ctx.shadowBlur = 0;
+            // 外圈光晕
+            ctx.beginPath();
+            ctx.arc(center.x, center.y, CONFIG.ELIMINATION_RADIUS, 0, Math.PI*2);
+            ctx.fillStyle = isOpen ? "rgba(255, 100, 100, 0.25)" : "rgba(100, 200, 255, 0.2)";
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(center.x, center.y, 22, 0, Math.PI*2);
+            ctx.fillStyle = isOpen ? "#ff884d" : "#4dc3ff";
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(center.x, center.y, 14, 0, Math.PI*2);
+            ctx.fillStyle = "white";
+            ctx.fill();
+            // 嘴巴开合程度文字
+            ctx.font = "bold 14px monospace";
+            ctx.fillStyle = "#fff9e0";
+            ctx.shadowBlur = 4;
+            ctx.fillText(`${Math.floor(ratio*100)}%`, center.x-22, center.y-18);
+            if (isOpen) {
+                ctx.font = "20px sans-serif";
+                ctx.fillStyle = "#ffdd88";
+                ctx.fillText("😲", center.x-12, center.y-28);
+            }
+        }
+        
+        // 消除特效 (波纹)
+        function drawEliminateEffect() {
+            if (!eliminateEffect.active) return;
+            const t = eliminateEffect.timer;
+            const maxRadius = 50 * (1 - t/0.25);
+            ctx.beginPath();
+            ctx.arc(eliminateEffect.x, eliminateEffect.y, maxRadius, 0, Math.PI*2);
+            ctx.fillStyle = `rgba(255, 220, 100, ${0.6 - t*2})`;
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(eliminateEffect.x, eliminateEffect.y, maxRadius*0.6, 0, Math.PI*2);
+            ctx.fillStyle = `rgba(255, 80, 80, ${0.8 - t*3})`;
+            ctx.fill();
+            eliminateEffect.timer -= 0.016;
+            if (eliminateEffect.timer <= 0) eliminateEffect.active = false;
+        }
+        
+        // ---------- 主绘制与游戏循环 (集成在MediaPipe回调中, 保证口部同步) ----------
+        let lastUpdateTime = 0;
+        function onFaceMeshResults(results) {
+            if (!ctx || !canvas) return;
+            const nowMs = performance.now();
+            const nowSec = nowMs / 1000;
+            if (lastUpdateTime === 0) lastUpdateTime = nowSec;
+            let delta = Math.min(nowSec - lastUpdateTime, 0.033);
+            if (delta <= 0) delta = 0.016;
+            lastUpdateTime = nowSec;
+            
+            const w = canvas.width;
+            const h = canvas.height;
+            if (w === 0 || h === 0) return;
+            
+            // 1. 绘制摄像头背景 (低透明度背景其实是完全可见的摄像头，不加遮盖)
+            if (results.image) {
+                ctx.save();
+                ctx.drawImage(results.image, 0, 0, w, h);
+                // 极轻微柔化暗角，凸显水果但保留背景完全可见 (透明度低满足需求)
+                ctx.fillStyle = "rgba(0,0,0,0.1)";
+                ctx.fillRect(0, 0, w, h);
+                ctx.restore();
+            } else {
+                ctx.fillStyle = "#0b1120";
+                ctx.fillRect(0, 0, w, h);
+            }
+            
+            // 2. 获取嘴部数据 (关键点 和 开合比例)
+            let currentMouthCenter = null;
+            let currentOpenRatio = 0;
+            if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+                const landmarks = results.multiFaceLandmarks[0];
+                if (landmarks) {
+                    currentOpenRatio = computeMouthOpenRatio(landmarks, w, h);
+                    currentMouthCenter = getMouthCenter(landmarks, w, h);
+                }
+            }
+            
+            // 更新全局嘴部中心
+            if (currentMouthCenter) mouthCenter = currentMouthCenter;
+            mouthOpenRatio = currentOpenRatio;
+            
+            // 张闭嘴状态机 (带滞回阈值，避免抖动)
+            let newMouthOpen = isMouthOpen;
+            if (currentOpenRatio > CONFIG.MOUTH_OPEN_THRESHOLD) newMouthOpen = true;
+            else if (currentOpenRatio < CONFIG.MOUTH_CLOSE_THRESHOLD) newMouthOpen = false;
+            // 更新UI文字
+            mouthStateSpan.innerText = newMouthOpen ? "😲 张开 (消除)" : "👄 闭合";
+            mouthStateSpan.style.background = newMouthOpen ? "#ff884d" : "#2ecc71";
+            
+            // 触发消除 (当张嘴状态从false变为true 且 冷却满足)
+            const currentMs = nowMs;
+            if (newMouthOpen === true && lastMouthOpenFlag === false && currentMouthCenter) {
+                // 张嘴瞬间触发精准消除
+                eliminateFruitByMouth(currentMouthCenter, currentMs);
+            }
+            lastMouthOpenFlag = newMouthOpen;
+            isMouthOpen = newMouthOpen;
+            
+            // 3. 更新游戏逻辑 (生成水果 + 物理更新)
+            generateFruitsByInterval(nowSec, w);
+            updateFruits(delta, w, h);
+            
+            // 额外限制水果总数防止卡顿
+            if (fruits.length > 70) fruits = fruits.slice(0, 65);
+            
+            // 4. 绘制所有水果
+            drawFruits();
+            
+            // 5. 绘制嘴部反馈光晕 + 消除特效
+            if (mouthCenter && mouthCenter.x > 0 && mouthCenter.y > 0) {
+                drawMouthFeedback(mouthCenter, isMouthOpen, mouthOpenRatio);
+            }
+            drawEliminateEffect();
+            
+            // 额外显示“咬一口”提示
+            if (isMouthOpen && (currentMs - lastEliminateTime < 300)) {
+                ctx.font = "bold 18px system-ui";
+                ctx.fillStyle = "#fff2b5";
+                ctx.shadowBlur = 8;
+                ctx.fillText("✨ 精准消除 ✨", w/2-80, 90);
+            }
+            
+            // 帧率友好，复原阴影
+            ctx.shadowBlur = 0;
+        }
+        
+        // ---------- 初始化摄像头和MediaPipe ----------
+        async function initFaceTracking() {
+            const loadingDiv = document.getElementById('loadingMsg');
+            if (!canvas) return;
+            
+            // 设置canvas分辨率自适应
+            function resizeCanvas() {
+                canvas.width = window.innerWidth;
+                canvas.height = window.innerHeight;
+            }
+            window.addEventListener('resize', () => resizeCanvas());
+            resizeCanvas();
+            
+            faceMesh = new FaceMesh({
+                locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+            });
+            
+            faceMesh.setOptions({
+                maxNumFaces: 1,
+                refineLandmarks: true,        // 获得更精准嘴唇轮廓
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+            
+            faceMesh.onResults(onFaceMeshResults);
+            
+            // 摄像头准备
+            const videoElement = document.createElement('video');
+            camera = new Camera(videoElement, {
+                onFrame: async () => {
+                    if (faceMesh) await faceMesh.send({ image: videoElement });
+                },
+                width: 720,
+                height: 540   // 移动端性能平衡
+            });
+            
+            try {
+                await camera.start();
+                // 初始化水果
+                fruits = [];
+                score = 0;
+                scoreSpan.innerText = "0";
+                lastFruitGen = performance.now() / 1000;
+                // 预生成一些水果让场景不空旷
+                for (let i = 0; i < 8; i++) {
+                    let fb = spawnRandomFruit(canvas.width);
+                    if (fb) {
+                        fb.y = -Math.random() * 200 - 50;
+                        fruits.push(fb);
+                    }
+                }
+                isModelReady = true;
+                if (loadingDiv) {
+                    loadingDiv.style.opacity = "0";
+                    setTimeout(() => { if(loadingDiv) loadingDiv.style.display = "none"; }, 800);
+                }
+            } catch(err) {
+                console.error(err);
+                if(loadingDiv) {
+                    loadingDiv.innerHTML = "⚠️ 无法启动摄像头<br>请检查权限后刷新";
+                    loadingDiv.style.whiteSpace = "normal";
+                }
+            }
+        }
+        
+        // 降级备用逻辑
+        function fallbackMode() {
+            const loadingDiv = document.getElementById('loadingMsg');
+            if(loadingDiv) loadingDiv.innerHTML = "⚠️ 无法加载AI模型<br>但你可以体验水果雨 (无嘴控)";
+            // 至少让水果动起来
+            function animateFallback() {
+                if (!ctx || !canvas) return;
+                const w = canvas.width, h = canvas.height;
+                ctx.fillStyle = "#0a1020";
+                ctx.fillRect(0, 0, w, h);
+                const now = performance.now() / 1000;
+                let delta = 0.016;
+                if (lastUpdateTime !== 0) delta = Math.min(now - lastUpdateTime, 0.033);
+                lastUpdateTime = now;
+                generateFruitsByInterval(now, w);
+                updateFruits(delta, w, h);
+                drawFruits();
+                ctx.fillStyle = "white";
+                ctx.font = "18px monospace";
+                ctx.fillText("嘴部控制未启动，刷新页面重试", w/2-150, 70);
+                requestAnimationFrame(animateFallback);
+            }
+            lastUpdateTime = 0;
+            requestAnimationFrame(animateFallback);
+        }
+        
+        // 引导启动
+        if (typeof FaceMesh !== 'undefined' && typeof Camera !== 'undefined') {
+            initFaceTracking().catch(e => {
+                console.warn(e);
+                fallbackMode();
+            });
+        } else {
+            fallbackMode();
+        }
+    })();
+</script>
+</body>
+</html>
